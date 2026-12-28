@@ -30,6 +30,10 @@ pub struct HubConfig {
     pub buffer_bytes: usize,
     /// Retry interval for subscriptions whose events did not fit the send queue.
     pub lost_retry: Duration,
+    /// Maximum allowed window size per subscription.
+    pub max_window: u32,
+    /// Maximum concurrent subscriptions allowed in one session.
+    pub max_subs_per_session: usize,
 }
 
 impl Default for HubConfig {
@@ -40,6 +44,8 @@ impl Default for HubConfig {
             buffer_events: 256,
             buffer_bytes: 1024 * 1024,
             lost_retry: Duration::from_secs(1),
+            max_window: 10_000,
+            max_subs_per_session: 256,
         }
     }
 }
@@ -271,8 +277,14 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         let Some(entry) = subs.get_mut(&sub_id) else {
             return;
         };
-        entry.spec.window = entry.spec.window.saturating_add(count);
-        if let Some(event) = entry.sub.extend(ctx, count).await {
+        let max_window = self.inner.config.max_window;
+        let allowed_add = max_window.saturating_sub(entry.spec.window);
+        let delta = count.min(allowed_add);
+        if delta == 0 {
+            return;
+        }
+        entry.spec.window = entry.spec.window.saturating_add(delta);
+        if let Some(event) = entry.sub.extend(ctx, delta).await {
             let terminal = self.emit(entry, conn.as_ref(), event);
             if terminal {
                 subs.remove(&sub_id);
@@ -345,6 +357,17 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
 
     async fn start_sub(&self, state: &mut SessionState<Ctx>, spec: WatchSpec) {
         let sub_id = spec.sub_id;
+        let cfg = &self.inner.config;
+        if spec.window > cfg.max_window
+            || (state.subs.len() >= cfg.max_subs_per_session && !state.subs.contains_key(&sub_id))
+        {
+            self.send_reset(
+                state.conn.as_ref(),
+                sub_id,
+                crate::wire::ResetReason::InvalidQuery,
+            );
+            return;
+        }
         let factory = self
             .inner
             .factories
@@ -379,9 +402,13 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         &self,
         state: &mut SessionState<Ctx>,
         mut entry: SubEntry<Ctx>,
-        spec: WatchSpec,
+        mut spec: WatchSpec,
     ) {
         let sub_id = spec.sub_id;
+        let cfg = &self.inner.config;
+        if spec.window > cfg.max_window {
+            spec.window = cfg.max_window;
+        }
         let window_changed = entry.spec.window != spec.window;
         if window_changed {
             entry.sub.set_window(spec.window);

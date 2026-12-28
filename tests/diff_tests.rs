@@ -727,3 +727,63 @@ fn mutate_list(list: &mut Vec<TestItem>, lcg: &mut SimpleLcg) {
         }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum BookState {
+    Unstarted,
+    InProgress { track: u32, pos: u64 },
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Diffable)]
+struct BookWithValueFields {
+    #[diff(key)]
+    id: u32,
+    title: String,
+    #[diff(value)]
+    state: BookState,
+    #[diff(value)]
+    tags: std::collections::BTreeSet<String>,
+}
+
+#[test]
+fn test_diff_value_attribute_for_enum_and_set() {
+    let mut b1 = BookWithValueFields {
+        id: 7,
+        title: "Book".to_string(),
+        state: BookState::Unstarted,
+        tags: ["litrpg".to_string()].into_iter().collect(),
+    };
+    let b2 = BookWithValueFields {
+        id: 7,
+        title: "Book".to_string(),
+        state: BookState::InProgress { track: 1, pos: 90 },
+        tags: ["litrpg".to_string(), "favorite".to_string()]
+            .into_iter()
+            .collect(),
+    };
+
+    assert!(b1.diff(&b1).is_none());
+    let mut p1 = b1.diff(&b2).expect("value fields changed");
+    assert_eq!(p1.id, 7);
+    assert!(p1.title.is_none());
+    assert_eq!(p1.state, Some(BookState::InProgress { track: 1, pos: 90 }));
+    assert_eq!(p1.tags.as_ref().map(|t| t.len()), Some(2));
+
+    let b3 = BookWithValueFields {
+        state: BookState::Finished,
+        ..b2.clone()
+    };
+    let p2 = b2.diff(&b3).expect("state changed");
+    assert!(p2.tags.is_none());
+    BookWithValueFields::merge_patch(&mut p1, &p2);
+    assert_eq!(p1.state, Some(BookState::Finished));
+    assert_eq!(p1.tags.as_ref().map(|t| t.len()), Some(2));
+
+    b1.apply_patch(&p1);
+    assert_eq!(b1, b3);
+
+    let full = b3.to_full_patch();
+    assert_eq!(full.state, Some(BookState::Finished));
+    assert_eq!(full.tags, Some(b3.tags.clone()));
+}

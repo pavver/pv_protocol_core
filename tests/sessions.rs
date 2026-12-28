@@ -432,3 +432,43 @@ async fn extend_right_after_watch_is_not_lost() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn hub_rejects_window_and_subscription_count_over_limits() -> TestResult {
+    let cfg = HubConfig {
+        max_window: 5,
+        max_subs_per_session: 1,
+        ..HubConfig::default()
+    };
+    let server = start_server(cfg).await?;
+    server.handler.put(note(1, 1, 1));
+    let c = connect(&server, 1, false).await?;
+
+    let query = NotesQuery {
+        owner: None,
+        descending: false,
+    };
+
+    // Exceeding max_window resets with InvalidQuery.
+    let mut over_window = c.client.watch::<Notes>(query.clone(), 10)?;
+    assert!(matches!(
+        next_update(&mut over_window).await?,
+        SubscriptionUpdate::Reset(pv_protocol_core::ResetReason::InvalidQuery)
+    ));
+
+    // First valid subscription succeeds.
+    let mut sub1 = c.client.watch::<Notes>(query.clone(), 2)?;
+    assert!(matches!(
+        next_update(&mut sub1).await?,
+        SubscriptionUpdate::Changes { .. }
+    ));
+
+    // Second subscription exceeds max_subs_per_session = 1.
+    let mut sub2 = c.client.watch::<Notes>(query, 2)?;
+    assert!(matches!(
+        next_update(&mut sub2).await?,
+        SubscriptionUpdate::Reset(pv_protocol_core::ResetReason::InvalidQuery)
+    ));
+
+    Ok(())
+}

@@ -92,8 +92,8 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
         if attrs.is_key {
             // key field is always sent, so it is not Option
             quote! { pub #field_name: #field_ty }
-        } else if attrs.is_immutable {
-            // immutable fields are Option in the patch type
+        } else if attrs.is_immutable || attrs.is_value {
+            // immutable and atomic value fields are Option<T> in the patch type
             quote! { pub #field_name: Option<#field_ty> }
         } else {
             // standard fields: resolve patch type using GetPatchType associated type
@@ -113,6 +113,14 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
         } else if attrs.is_immutable {
             quote! {
                 #field_name: None
+            }
+        } else if attrs.is_value {
+            quote! {
+                #field_name: if self.#field_name != new.#field_name {
+                    Some(new.#field_name.clone())
+                } else {
+                    None
+                }
             }
         } else {
             quote! {
@@ -150,7 +158,7 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
             quote! {
                 self.#field_name = patch.#field_name.clone();
             }
-        } else if attrs.is_immutable {
+        } else if attrs.is_immutable || attrs.is_value {
             quote! {
                 if let Some(ref val) = patch.#field_name {
                     self.#field_name = val.clone();
@@ -172,7 +180,7 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
             quote! {
                 #field_name: self.#field_name.clone()
             }
-        } else if attrs.is_immutable {
+        } else if attrs.is_immutable || attrs.is_value {
             quote! {
                 #field_name: Some(self.#field_name.clone())
             }
@@ -192,7 +200,7 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
             quote! {
                 old.#field_name = new.#field_name.clone();
             }
-        } else if attrs.is_immutable {
+        } else if attrs.is_immutable || attrs.is_value {
             quote! {
                 if new.#field_name.is_some() {
                     old.#field_name = new.#field_name.clone();
@@ -253,11 +261,13 @@ pub fn derive_diffable(input: TokenStream) -> TokenStream {
 struct FieldAttrs {
     is_key: bool,
     is_immutable: bool,
+    is_value: bool,
 }
 
 fn parse_field_attrs(field: &Field) -> Result<FieldAttrs, syn::Error> {
     let mut is_key = false;
     let mut is_immutable = false;
+    let mut is_value = false;
 
     for attr in &field.attrs {
         if attr.path().is_ident("diff") {
@@ -276,30 +286,38 @@ fn parse_field_attrs(field: &Field) -> Result<FieldAttrs, syn::Error> {
                     }
                     is_immutable = true;
                     Ok(())
+                } else if meta.path.is_ident("value") {
+                    if is_value {
+                        return Err(meta.error("duplicate `value` attribute on field"));
+                    }
+                    is_value = true;
+                    Ok(())
                 } else {
                     Err(meta.error(
-                        "unrecognized diff attribute; only `key` and `immutable` are supported",
+                        "unrecognized diff attribute; only `key`, `immutable`, and `value` are supported",
                     ))
                 }
             })?;
             if !found_any {
                 return Err(syn::Error::new_spanned(
                     attr,
-                    "empty #[diff] attribute; expected #[diff(key)] or #[diff(immutable)]",
+                    "empty #[diff] attribute; expected #[diff(key)], #[diff(immutable)], or #[diff(value)]",
                 ));
             }
         }
     }
 
-    if is_key && is_immutable {
+    let flag_count = usize::from(is_key) + usize::from(is_immutable) + usize::from(is_value);
+    if flag_count > 1 {
         return Err(syn::Error::new_spanned(
             field,
-            "a field cannot be both `key` and `immutable`",
+            "a field may have at most one of `key`, `immutable`, or `value`",
         ));
     }
 
     Ok(FieldAttrs {
         is_key,
         is_immutable,
+        is_value,
     })
 }
