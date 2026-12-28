@@ -1,6 +1,4 @@
-use super::{
-    Diffable, VecPatch, apply_value_list, compact_keyed_ops, diff_value_list, merge_value_list,
-};
+use super::{Diffable, VecPatch, compact_keyed_ops};
 
 /// Trait used by the Diffable derive macro to automatically resolve the patch type
 /// and diff/apply operations for fields.
@@ -154,6 +152,64 @@ where
     }
 }
 
+macro_rules! impl_value_list_ops {
+    () => {
+        fn diff_list_op(
+            old: &[Self],
+            new: &[Self],
+        ) -> $crate::diff::VecPatch<Self::Key, Self, Self::ItemPatch>
+        where
+            Self: Clone + PartialEq,
+        {
+            $crate::diff::diff_value_list(old, new)
+        }
+
+        fn apply_list_patch(
+            target: &mut Vec<Self>,
+            patch: &$crate::diff::VecPatch<Self::Key, Self, Self::ItemPatch>,
+        ) where
+            Self: Clone + PartialEq,
+        {
+            $crate::diff::apply_value_list(target, patch);
+        }
+
+        fn merge_list_patch(
+            old: &mut $crate::diff::VecPatch<Self::Key, Self, Self::ItemPatch>,
+            new: &$crate::diff::VecPatch<Self::Key, Self, Self::ItemPatch>,
+        ) where
+            Self: Clone + PartialEq,
+        {
+            $crate::diff::merge_value_list(old, new);
+        }
+    };
+}
+
+macro_rules! impl_scalar_field_ops {
+    () => {
+        fn resolve_diff(old: &Self, new: &Self) -> Self::FieldPatch {
+            if old != new { Some(new.clone()) } else { None }
+        }
+
+        fn resolve_apply(target: &mut Self, patch: &Self::FieldPatch) {
+            if let Some(val) = patch {
+                *target = val.clone();
+            }
+        }
+
+        fn resolve_full(val: &Self) -> Self::FieldPatch {
+            Some(val.clone())
+        }
+
+        fn resolve_merge(old: &mut Self::FieldPatch, new: &Self::FieldPatch) {
+            if new.is_some() {
+                *old = new.clone();
+            }
+        }
+
+        impl_value_list_ops!();
+    };
+}
+
 // Helper macro to implement GetPatchType for value types (non-diffable leaf nodes).
 #[macro_export]
 macro_rules! impl_value_diff {
@@ -242,48 +298,7 @@ where
 
     const IS_ID_BASED: bool = false;
 
-    fn resolve_diff(old: &Self, new: &Self) -> Self::FieldPatch {
-        if old != new { Some(new.clone()) } else { None }
-    }
-
-    fn resolve_apply(target: &mut Self, patch: &Self::FieldPatch) {
-        if let Some(val) = patch {
-            *target = val.clone();
-        }
-    }
-
-    fn resolve_full(val: &Self) -> Self::FieldPatch {
-        Some(val.clone())
-    }
-
-    fn resolve_merge(old: &mut Self::FieldPatch, new: &Self::FieldPatch) {
-        if new.is_some() {
-            *old = new.clone();
-        }
-    }
-
-    fn diff_list_op(old: &[Self], new: &[Self]) -> VecPatch<Self::Key, Self, Self::ItemPatch>
-    where
-        Self: Clone + PartialEq,
-    {
-        diff_value_list(old, new)
-    }
-
-    fn apply_list_patch(target: &mut Vec<Self>, patch: &VecPatch<Self::Key, Self, Self::ItemPatch>)
-    where
-        Self: Clone + PartialEq,
-    {
-        apply_value_list(target, patch);
-    }
-
-    fn merge_list_patch(
-        old: &mut VecPatch<Self::Key, Self, Self::ItemPatch>,
-        new: &VecPatch<Self::Key, Self, Self::ItemPatch>,
-    ) where
-        Self: Clone + PartialEq,
-    {
-        merge_value_list(old, new);
-    }
+    impl_scalar_field_ops!();
 }
 
 impl<T> GetPatchType for Vec<T>
@@ -317,26 +332,5 @@ where
         T::merge_list_patch(old, new);
     }
 
-    fn diff_list_op(old: &[Self], new: &[Self]) -> VecPatch<Self::Key, Self, Self::ItemPatch>
-    where
-        Self: Clone + PartialEq,
-    {
-        diff_value_list(old, new)
-    }
-
-    fn apply_list_patch(target: &mut Vec<Self>, patch: &VecPatch<Self::Key, Self, Self::ItemPatch>)
-    where
-        Self: Clone + PartialEq,
-    {
-        apply_value_list(target, patch);
-    }
-
-    fn merge_list_patch(
-        old: &mut VecPatch<Self::Key, Self, Self::ItemPatch>,
-        new: &VecPatch<Self::Key, Self, Self::ItemPatch>,
-    ) where
-        Self: Clone + PartialEq,
-    {
-        merge_value_list(old, new);
-    }
+    impl_value_list_ops!();
 }

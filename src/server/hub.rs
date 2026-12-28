@@ -219,7 +219,7 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         let resumed = existing.is_some();
         let cell = match existing {
             Some(cell) => cell,
-            None => self.create_session(peer, ctx.clone()),
+            None => self.create_session(peer, ctx.clone(), Some(handle.clone())),
         };
         let mut state = cell.state.lock().await;
         state.ctx = ctx;
@@ -308,17 +308,18 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         if let Some(cell) = session {
             return Arc::clone(cell);
         }
-        let cell = self.create_session(*handle.peer_key(), ctx.clone());
-        // The new session is not shared yet, so its lock is free.
-        if let Ok(mut state) = cell.state.try_lock() {
-            state.conn = Some(handle.clone());
-            state.detached_at = None;
-        }
+        let cell = self.create_session(*handle.peer_key(), ctx.clone(), Some(handle.clone()));
         *session = Some(Arc::clone(&cell));
         cell
     }
 
-    fn create_session(&self, peer: PublicKey, ctx: Ctx) -> Arc<SessionCell<Ctx>> {
+    fn create_session(
+        &self,
+        peer: PublicKey,
+        ctx: Ctx,
+        conn: Option<ConnectionHandle>,
+    ) -> Arc<SessionCell<Ctx>> {
+        let detached_at = conn.is_none().then(Instant::now);
         let cell = Arc::new(SessionCell {
             id: SessionId(Uuid::new_v4()),
             peer,
@@ -327,8 +328,8 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
             wake: Notify::new(),
             state: tokio::sync::Mutex::new(SessionState {
                 ctx,
-                conn: None,
-                detached_at: Some(Instant::now()),
+                conn,
+                detached_at,
                 subs: HashMap::new(),
             }),
             stop: self.inner.stop.child_token(),

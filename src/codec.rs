@@ -44,3 +44,33 @@ impl ProtocolCodec for JsonCodec {
         serde_json::from_slice(bytes).map_err(|e| CodecError::Deserialization(e.to_string()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn postcard_and_json_roundtrip_and_reject_garbage() {
+        let value = (42u32, "hello".to_string());
+
+        let pc = PostcardCodec::serialize(&value).expect("postcard encode");
+        assert_eq!(
+            PostcardCodec::deserialize::<(u32, String)>(&pc).expect("postcard decode"),
+            value
+        );
+        assert!(matches!(
+            PostcardCodec::deserialize::<(u32, String)>(&[0xff]),
+            Err(CodecError::Deserialization(_))
+        ));
+
+        let js = JsonCodec::serialize(&value).expect("json encode");
+        assert_eq!(
+            JsonCodec::deserialize::<(u32, String)>(&js).expect("json decode"),
+            value
+        );
+        assert!(matches!(
+            JsonCodec::deserialize::<(u32, String)>(b"not json"),
+            Err(CodecError::Deserialization(_))
+        ));
+    }
+}

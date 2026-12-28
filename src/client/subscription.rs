@@ -264,15 +264,20 @@ mod tests {
         TestItem { id, val }
     }
 
-    #[test]
-    fn seq_gap_triggers_resync_and_ignores_deltas_until_snapshot() -> TestResult {
+    type TestSub = (
+        TypedSub<TestCollection>,
+        mpsc::UnboundedReceiver<SubscriptionUpdate<TestItem>>,
+    );
+
+    fn new_sub_with_snapshot(
+        items: Vec<TestItem>,
+    ) -> Result<TestSub, Box<dyn std::error::Error + Send + Sync>> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut sub = TypedSub::<TestCollection>::new(tx);
-
         let snap: EventOf<TestItem> = SubscriptionEvent::Snapshot {
             seq: 1,
-            items: vec![item(1, 10)],
-            total_count: 1,
+            total_count: items.len() as u64,
+            items,
         };
         let outcome = sub.on_event(&PostcardCodec::serialize(&snap)?);
         assert!(matches!(outcome, Outcome::Applied));
@@ -280,9 +285,22 @@ mod tests {
             .try_recv()
             .map_err(|_| "missing initial snapshot update")?;
         assert!(matches!(update, SubscriptionUpdate::Changes { .. }));
+        Ok((sub, rx))
+    }
+
+    fn send_event(
+        sub: &mut TypedSub<TestCollection>,
+        event: &EventOf<TestItem>,
+    ) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(sub.on_event(&PostcardCodec::serialize(event)?))
+    }
+
+    #[test]
+    fn seq_gap_triggers_resync_and_ignores_deltas_until_snapshot() -> TestResult {
+        let (mut sub, mut rx) = new_sub_with_snapshot(vec![item(1, 10)])?;
 
         // Delta with a seq gap (seq 3 instead of 2) -> Outcome::Resync
-        let delta_gap: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta_gap = SubscriptionEvent::Delta {
             seq: 3,
             ops: vec![ListOp::Insert {
                 item: item(2, 20),
@@ -290,12 +308,11 @@ mod tests {
             }],
             total_count: 2,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta_gap)?);
-        assert!(matches!(outcome, Outcome::Resync));
+        assert!(matches!(send_event(&mut sub, &delta_gap)?, Outcome::Resync));
         assert!(rx.try_recv().is_err(), "no update should be sent on resync");
 
         // Further deltas are ignored (no update sent) while awaiting snapshot
-        let delta_ignored: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta_ignored = SubscriptionEvent::Delta {
             seq: 4,
             ops: vec![ListOp::Insert {
                 item: item(3, 30),
@@ -303,26 +320,27 @@ mod tests {
             }],
             total_count: 3,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta_ignored)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(
+            send_event(&mut sub, &delta_ignored)?,
+            Outcome::Applied
+        ));
         assert!(
             rx.try_recv().is_err(),
             "delta must be ignored while awaiting snapshot"
         );
 
         // Next snapshot arrives at seq 5
-        let snap2: EventOf<TestItem> = SubscriptionEvent::Snapshot {
+        let snap2 = SubscriptionEvent::Snapshot {
             seq: 5,
             items: vec![item(1, 10), item(2, 20)],
             total_count: 2,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&snap2)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(send_event(&mut sub, &snap2)?, Outcome::Applied));
         let update = rx.try_recv().map_err(|_| "missing snapshot update")?;
         assert!(matches!(update, SubscriptionUpdate::Changes { .. }));
 
         // After snapshot, deltas apply again at seq 6
-        let delta_ok: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta_ok = SubscriptionEvent::Delta {
             seq: 6,
             ops: vec![ListOp::Insert {
                 item: item(3, 30),
@@ -330,8 +348,7 @@ mod tests {
             }],
             total_count: 3,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta_ok)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(send_event(&mut sub, &delta_ok)?, Outcome::Applied));
         let update = rx
             .try_recv()
             .map_err(|_| "missing delta update after snapshot")?;
@@ -342,18 +359,9 @@ mod tests {
 
     #[test]
     fn duplicate_delta_is_ignored() -> TestResult {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut sub = TypedSub::<TestCollection>::new(tx);
+        let (mut sub, mut rx) = new_sub_with_snapshot(vec![item(1, 10)])?;
 
-        let snap: EventOf<TestItem> = SubscriptionEvent::Snapshot {
-            seq: 1,
-            items: vec![item(1, 10)],
-            total_count: 1,
-        };
-        sub.on_event(&PostcardCodec::serialize(&snap)?);
-        rx.try_recv().map_err(|_| "missing snapshot update")?;
-
-        let delta: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta = SubscriptionEvent::Delta {
             seq: 2,
             ops: vec![ListOp::Insert {
                 item: item(2, 20),
@@ -361,26 +369,26 @@ mod tests {
             }],
             total_count: 2,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(send_event(&mut sub, &delta)?, Outcome::Applied));
         rx.try_recv().map_err(|_| "missing delta update")?;
 
         // Duplicate delta (seq <= last) is ignored
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(send_event(&mut sub, &delta)?, Outcome::Applied));
         assert!(
             rx.try_recv().is_err(),
             "duplicate delta must not send update"
         );
 
         // Older delta (seq 1 <= last 2) is also ignored
-        let old_delta: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let old_delta = SubscriptionEvent::Delta {
             seq: 1,
             ops: vec![],
             total_count: 2,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&old_delta)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(
+            send_event(&mut sub, &old_delta)?,
+            Outcome::Applied
+        ));
         assert!(rx.try_recv().is_err(), "old delta must not send update");
 
         Ok(())
@@ -388,25 +396,18 @@ mod tests {
 
     #[test]
     fn delta_whose_ops_do_not_apply_triggers_resync() -> TestResult {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut sub = TypedSub::<TestCollection>::new(tx);
-
-        let snap: EventOf<TestItem> = SubscriptionEvent::Snapshot {
-            seq: 1,
-            items: vec![item(1, 10)],
-            total_count: 1,
-        };
-        sub.on_event(&PostcardCodec::serialize(&snap)?);
-        rx.try_recv().map_err(|_| "missing snapshot update")?;
+        let (mut sub, mut rx) = new_sub_with_snapshot(vec![item(1, 10)])?;
 
         // Delta whose ops fail to apply (missing key 999) -> Outcome::Resync
-        let delta_diverged: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta_diverged = SubscriptionEvent::Delta {
             seq: 2,
             ops: vec![ListOp::Remove { key: 999 }],
             total_count: 1,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&delta_diverged)?);
-        assert!(matches!(outcome, Outcome::Resync));
+        assert!(matches!(
+            send_event(&mut sub, &delta_diverged)?,
+            Outcome::Resync
+        ));
         assert!(
             rx.try_recv().is_err(),
             "no update should be sent on diverged delta"
@@ -417,19 +418,9 @@ mod tests {
 
     #[test]
     fn snapshot_after_local_changes_produces_only_difference() -> TestResult {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut sub = TypedSub::<TestCollection>::new(tx);
+        let (mut sub, mut rx) = new_sub_with_snapshot(vec![item(1, 10), item(2, 20), item(3, 30)])?;
 
-        let snap1: EventOf<TestItem> = SubscriptionEvent::Snapshot {
-            seq: 1,
-            items: vec![item(1, 10), item(2, 20), item(3, 30)],
-            total_count: 3,
-        };
-        sub.on_event(&PostcardCodec::serialize(&snap1)?);
-        rx.try_recv()
-            .map_err(|_| "missing initial snapshot update")?;
-
-        let delta: EventOf<TestItem> = SubscriptionEvent::Delta {
+        let delta = SubscriptionEvent::Delta {
             seq: 2,
             ops: vec![ListOp::Insert {
                 item: item(4, 40),
@@ -437,17 +428,16 @@ mod tests {
             }],
             total_count: 4,
         };
-        sub.on_event(&PostcardCodec::serialize(&delta)?);
+        send_event(&mut sub, &delta)?;
         rx.try_recv().map_err(|_| "missing delta update")?;
 
         // Snapshot at seq 3 with items [1, 3, 4, 5] (item 2 removed, item 5 inserted)
-        let snap2: EventOf<TestItem> = SubscriptionEvent::Snapshot {
+        let snap2 = SubscriptionEvent::Snapshot {
             seq: 3,
             items: vec![item(1, 10), item(3, 30), item(4, 40), item(5, 50)],
             total_count: 4,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&snap2)?);
-        assert!(matches!(outcome, Outcome::Applied));
+        assert!(matches!(send_event(&mut sub, &snap2)?, Outcome::Applied));
 
         let update = rx.try_recv().map_err(|_| "missing snapshot update")?;
         let SubscriptionUpdate::Changes {
@@ -480,23 +470,13 @@ mod tests {
 
     #[test]
     fn reset_closes_subscription_and_sends_reset_update() -> TestResult {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut sub = TypedSub::<TestCollection>::new(tx);
+        let (mut sub, mut rx) = new_sub_with_snapshot(vec![item(1, 10)])?;
 
-        let snap: EventOf<TestItem> = SubscriptionEvent::Snapshot {
-            seq: 1,
-            items: vec![item(1, 10)],
-            total_count: 1,
-        };
-        sub.on_event(&PostcardCodec::serialize(&snap)?);
-        rx.try_recv().map_err(|_| "missing snapshot update")?;
-
-        let reset: EventOf<TestItem> = SubscriptionEvent::Reset {
+        let reset = SubscriptionEvent::Reset {
             seq: 2,
             reason: ResetReason::AccessDenied,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&reset)?);
-        assert!(matches!(outcome, Outcome::Closed));
+        assert!(matches!(send_event(&mut sub, &reset)?, Outcome::Closed));
 
         let update = rx.try_recv().map_err(|_| "missing reset update")?;
         assert!(matches!(
