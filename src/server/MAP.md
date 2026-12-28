@@ -7,3 +7,4 @@ Does not own concrete domain handlers or database storage.
 - `hub.rs` - `SubscriptionHub` and `HubConfig` managing active sessions and broadcasts
 - `macros.rs` - `__service_dispatch!`, `__protocol_dispatch!`, and `delegate_handlers!` macros
 - `mod.rs` - `Server`, `Handler`, and `ServerOptions` driving `pv_link::ServerConnection`
+- `upload.rs` - `BodyStream`, `UploadHandler`, and typed one-way `push_event` helpers

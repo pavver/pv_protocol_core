@@ -53,6 +53,10 @@ pub(crate) enum Command {
     Unwatch {
         sub_id: SubId,
     },
+    SubscribeEvent {
+        name: &'static str,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+    },
     HelloDone {
         generation: u64,
         result: Result<SessionId, ()>,
@@ -88,6 +92,12 @@ impl SessionHandle {
         });
         Subscription::new(sub_id, rx, self.commands.clone())
     }
+
+    pub(crate) fn subscribe_event(&self, name: &'static str) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = self.commands.send(Command::SubscribeEvent { name, tx });
+        rx
+    }
 }
 
 enum HelloState {
@@ -107,6 +117,7 @@ struct Session {
     commands: mpsc::UnboundedSender<Command>,
     session_id: Option<SessionId>,
     subs: HashMap<SubId, Entry>,
+    event_listeners: HashMap<&'static str, Vec<mpsc::UnboundedSender<Vec<u8>>>>,
     hello: HelloState,
     generation: u64,
     /// Requests issued while `Hello` is in flight; sent after it succeeds.
@@ -131,6 +142,7 @@ pub(crate) fn start(transport: Arc<TransportClient>, stop: CancellationToken) ->
         commands: tx.clone(),
         session_id: None,
         subs: HashMap::new(),
+        event_listeners: HashMap::new(),
         hello: HelloState::Idle,
         generation: 0,
         pending: Vec::new(),
@@ -191,6 +203,9 @@ impl Session {
                 if self.subs.remove(&sub_id).is_some() {
                     self.send(SessionRequest::Unwatch { sub_id });
                 }
+            }
+            Command::SubscribeEvent { name, tx } => {
+                self.event_listeners.entry(name).or_default().push(tx);
             }
             Command::HelloDone { generation, result } => {
                 if !matches!(self.hello, HelloState::InFlight(g) if g == generation) {
@@ -307,6 +322,11 @@ impl Session {
                     Outcome::Closed => {
                         self.subs.remove(&sub_id);
                     }
+                }
+            }
+            ServerPush::Event { name, payload } => {
+                if let Some(listeners) = self.event_listeners.get_mut(name.as_str()) {
+                    listeners.retain(|tx| tx.send(payload.clone()).is_ok());
                 }
             }
         }

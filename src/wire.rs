@@ -94,6 +94,8 @@ pub enum SessionResponse {
 pub enum ServerPush {
     /// Postcard encoded `SubscriptionEvent` of the collection of `sub_id`.
     Subscription { sub_id: SubId, event: Vec<u8> },
+    /// Postcard encoded typed `ServerEvent` identified by `ServerEvent::NAME`.
+    Event { name: String, payload: Vec<u8> },
 }
 
 /// Why a subscription was terminated by the server.

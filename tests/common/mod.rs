@@ -10,12 +10,12 @@ use pv_link::client::{ConstantBackoff, Endpoint, EndpointId, EndpointKind, Serve
 use pv_link::crypto::{Keypair, MemoryKeyStore, PublicKey};
 use pv_link::{ClientConfig, ConnectionHandle, ServerConfig, TransportClient, TransportState};
 use pv_protocol_core::server::{
-    Change, CollectionSource, Handler, HubConfig, ItemStream, RequestContext, Server,
-    ServerOptions, StreamHandler, SubscriptionHub, Window,
+    BodyStream, Change, CollectionSource, Handler, HubConfig, ItemStream, RequestContext, Server,
+    ServerOptions, StreamHandler, SubscriptionHub, UploadHandler, Window,
 };
 use pv_protocol_core::{
-    Collection, CoreError, Diffable, Fault, ProtocolClient, Request, StreamRequest, protocol,
-    service,
+    Collection, CoreError, Diffable, Fault, ProtocolClient, Request, ServerEvent, StreamRequest,
+    UploadRequest, protocol, service,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -125,11 +125,33 @@ impl StreamRequest for Count {
     type Error = NoteError;
 }
 
+/// Uploads a stream of `u32` chunks and returns their sum plus `initial`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UploadSum {
+    pub initial: u32,
+}
+impl UploadRequest for UploadSum {
+    type BodyItem = u32;
+    type Response = u32;
+    type Error = NoteError;
+}
+
+/// Typed one-way server push event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeEvent {
+    pub message: String,
+}
+impl ServerEvent for NoticeEvent {
+    const NAME: &'static str = "notice";
+}
+
 service! {
     pub NotesService => NotesRequest {
         requests: [Echo, Step, SlowStep, PutNote, DeleteNote],
         streams: [Count],
+        uploads: [UploadSum],
         collections: [Notes],
+        events: [NoticeEvent],
     }
 }
 
@@ -218,6 +240,22 @@ pub struct TestHandler {
     pub log: Mutex<Vec<u32>>,
     /// Tags of `SlowStep` requests that observed cancellation.
     pub cancelled: Mutex<Vec<u32>>,
+}
+
+#[async_trait]
+impl UploadHandler<UploadSum, UserCtx> for TestHandler {
+    async fn handle_upload(
+        &self,
+        _cx: &RequestContext<UserCtx>,
+        r: UploadSum,
+        mut body: BodyStream<UploadSum>,
+    ) -> Result<u32, Fault<NoteError>> {
+        let mut total = r.initial;
+        while let Some(item) = body.next().await {
+            total += item?;
+        }
+        Ok(total)
+    }
 }
 
 #[async_trait]
@@ -390,6 +428,7 @@ pub struct Host {
 pv_protocol_core::delegate_handlers!(Host, UserCtx, |h| &*h.inner,
     requests: [Echo, Step, SlowStep, PutNote, DeleteNote],
     streams: [Count],
+    uploads: [UploadSum],
 );
 
 pub async fn start_server_with(

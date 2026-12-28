@@ -7,17 +7,21 @@ mod subscription;
 pub use auth::{AuthStatus, CredentialsAuth};
 pub use subscription::{Subscription, SubscriptionUpdate};
 
-use crate::codec;
-use crate::error::{CallError, Fault};
+use crate::codec::{self, CodecError};
+use crate::error::{CallError, CoreError, Fault};
 use crate::request::{
-    Collection, CollectionRoute, Includes, Protocol, Request, Routed, StreamRequest,
+    Collection, CollectionRoute, EventRoute, Includes, Protocol, Request, Routed, ServerEvent,
+    StreamRequest, UploadRequest,
 };
 use crate::wire::{ClientMessage, SubId};
-use pv_link::runtime::MaybeSend;
+use futures_util::{Stream, StreamExt};
+use pv_link::runtime::{MaybeSend, timeout};
 use pv_link::{ResponseStream, TransportClient, TransportError};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Typed protocol client.
@@ -27,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 pub struct ProtocolClient<P: Protocol> {
     transport: Arc<TransportClient>,
     session: session::SessionHandle,
+    default_timeout: Option<Duration>,
     stop: CancellationToken,
     _protocol: PhantomData<fn() -> P>,
 }
@@ -39,9 +44,16 @@ impl<P: Protocol> ProtocolClient<P> {
         Self {
             transport,
             session,
+            default_timeout: None,
             stop,
             _protocol: PhantomData,
         }
+    }
+
+    /// Set a default timeout applied to every [`Self::call`]; dropping on timeout sends `Cancel`.
+    pub fn with_default_timeout(mut self, duration: Duration) -> Self {
+        self.default_timeout = Some(duration);
+        self
     }
 
     pub fn transport(&self) -> &Arc<TransportClient> {
@@ -50,6 +62,32 @@ impl<P: Protocol> ProtocolClient<P> {
 
     /// Send a typed request and wait for its response.
     pub async fn call<R>(&self, request: R) -> Result<R::Response, CallError<R::Error>>
+    where
+        R: Request + Routed,
+        P: Includes<R::Service>,
+    {
+        if let Some(limit) = self.default_timeout {
+            return self.call_with_timeout(request, limit).await;
+        }
+        self.call_inner(request).await
+    }
+
+    /// Send a typed request with a caller-supplied timeout; timing out cancels the request on the server.
+    pub async fn call_with_timeout<R>(
+        &self,
+        request: R,
+        limit: Duration,
+    ) -> Result<R::Response, CallError<R::Error>>
+    where
+        R: Request + Routed,
+        P: Includes<R::Service>,
+    {
+        timeout(limit, self.call_inner(request))
+            .await
+            .unwrap_or_else(|_| Err(CallError::Core(CoreError::Timeout)))
+    }
+
+    async fn call_inner<R>(&self, request: R) -> Result<R::Response, CallError<R::Error>>
     where
         R: Request + Routed,
         P: Includes<R::Service>,
@@ -73,6 +111,36 @@ impl<P: Protocol> ProtocolClient<P> {
         })
     }
 
+    /// Send a typed request with a streamed upload body and wait for its single response.
+    pub async fn call_upload<R, S>(
+        &self,
+        request: R,
+        body: S,
+    ) -> Result<R::Response, CallError<R::Error>>
+    where
+        R: UploadRequest + Routed,
+        P: Includes<R::Service>,
+        S: Stream<Item = R::BodyItem> + Unpin + MaybeSend,
+    {
+        let payload = encode_call::<P, R>(request)?;
+        let encoded = body.filter_map(|item| async move {
+            match codec::encode(&item) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot encode upload body item");
+                    None
+                }
+            }
+        });
+        let encoded = Box::pin(encoded);
+        let response = self
+            .transport
+            .request_with_body(payload, R::PRIORITY, encoded)
+            .await?;
+        let result: Result<R::Response, Fault<R::Error>> = codec::decode(&response)?;
+        result.map_err(CallError::from)
+    }
+
     /// Subscribe to the first `window` items of collection `C` matching `query`.
     pub fn watch<C>(&self, query: C::Query, window: u32) -> Result<Subscription<C>, CallError<()>>
     where
@@ -81,6 +149,32 @@ impl<P: Protocol> ProtocolClient<P> {
     {
         let query = codec::encode(&query)?;
         Ok(self.session.watch::<C>(SubId::new(), query, window))
+    }
+
+    /// Subscribe to typed one-way server push events `E`.
+    pub fn subscribe_event<E>(&self) -> EventSubscription<E>
+    where
+        E: ServerEvent + EventRoute,
+        P: Includes<E::Service>,
+    {
+        EventSubscription {
+            rx: self.session.subscribe_event(E::NAME),
+            _event: PhantomData,
+        }
+    }
+}
+
+/// Receiver of typed one-way server push events `E`.
+pub struct EventSubscription<E: ServerEvent> {
+    rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    _event: PhantomData<fn() -> E>,
+}
+
+impl<E: ServerEvent> EventSubscription<E> {
+    /// Next event from the server, or `None` once the client is dropped.
+    pub async fn next(&mut self) -> Option<Result<E, CodecError>> {
+        let bytes = self.rx.recv().await?;
+        Some(codec::decode(&bytes))
     }
 }
 

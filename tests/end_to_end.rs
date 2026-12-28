@@ -173,3 +173,69 @@ async fn subscription_follows_filter_permissions_and_order() -> TestResult {
     assert_eq!(ids(&sub), vec![3, 1]);
     Ok(())
 }
+
+#[tokio::test]
+async fn call_with_timeout_cancels_slow_request() -> TestResult {
+    let server = start_server(HubConfig::default()).await?;
+    let c = connect(&server, 1, false).await?;
+
+    let err = c
+        .client
+        .call_with_timeout(SlowStep { tag: 77, ms: 5_000 }, Duration::from_millis(60))
+        .await
+        .expect_err("must time out");
+    assert!(matches!(err, CallError::Core(CoreError::Timeout)));
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(server.handler.cancelled.lock().contains(&77));
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_request_streams_body_and_returns_typed_response() -> TestResult {
+    let server = start_server(HubConfig::default()).await?;
+    let c = connect(&server, 1, false).await?;
+
+    let body = futures_util::stream::iter(vec![10u32, 20, 30, 5]);
+    let sum = c
+        .client
+        .call_upload(UploadSum { initial: 100 }, body)
+        .await?;
+    assert_eq!(sum, 165);
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_push_event_reaches_subscribed_client() -> TestResult {
+    let server = start_server(HubConfig::default()).await?;
+    let c = connect(&server, 1, false).await?;
+
+    let mut events = c.client.subscribe_event::<NoticeEvent>();
+    // Ensure connection handle is recorded on server.
+    let _ = c.client.call(Echo("hi".into())).await?;
+    let handle = server
+        .connections
+        .lock()
+        .first()
+        .cloned()
+        .ok_or("missing server handle")?;
+
+    pv_protocol_core::server::push_event(
+        &handle,
+        &NoticeEvent {
+            message: "download complete".into(),
+        },
+    )
+    .await?;
+
+    let received = tokio::time::timeout(Duration::from_secs(3), events.next())
+        .await?
+        .ok_or("event stream closed")??;
+    assert_eq!(
+        received,
+        NoticeEvent {
+            message: "download complete".into()
+        }
+    );
+    Ok(())
+}

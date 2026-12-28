@@ -21,7 +21,7 @@ pub mod server;
 pub mod version;
 pub mod wire;
 
-pub use client::{CallStream, ProtocolClient, Subscription, SubscriptionUpdate};
+pub use client::{CallStream, EventSubscription, ProtocolClient, Subscription, SubscriptionUpdate};
 pub use codec::CodecError;
 pub use diff::{Diffable, GetPatchType};
 pub use error::{CallError, CoreError, Fault};
@@ -29,7 +29,8 @@ pub use list::{ItemChange, ListError, ListOp, ListOps, Position, apply_list, dif
 pub use page::{Cursor, Page, PageRequest, SortOrder};
 pub use pv_protocol_macros::Diffable;
 pub use request::{
-    Collection, CollectionRoute, Includes, Protocol, Request, Routed, Service, StreamRequest,
+    Collection, CollectionRoute, EventRoute, Includes, Protocol, Request, Routed, ServerEvent,
+    Service, StreamRequest, UploadRequest,
 };
 pub use wire::{ResetReason, SessionId, SubId};
 
