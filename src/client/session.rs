@@ -7,7 +7,7 @@
 
 use super::spawn_detached;
 use super::subscription::{Subscription, TypedSub};
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::error::Fault;
 use crate::request::Collection;
 use crate::wire::{
@@ -288,7 +288,7 @@ impl Session {
     }
 
     fn on_push(&mut self, payload: &[u8]) {
-        let push: ServerPush = match PostcardCodec::deserialize(payload) {
+        let push: ServerPush = match codec::decode(payload) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "undecodable server push");
@@ -346,8 +346,8 @@ async fn session_request(
     request: &SessionRequest,
 ) -> Result<SessionResponse, SessionCallError> {
     let message: ClientMessage<()> = ClientMessage::Session(request.clone());
-    let payload = PostcardCodec::serialize(&message)?;
+    let payload = codec::encode(&message)?;
     let response = transport.request(payload, Priority::Normal).await?;
-    let result: Result<SessionResponse, Fault<()>> = PostcardCodec::deserialize(&response)?;
+    let result: Result<SessionResponse, Fault<()>> = codec::decode(&response)?;
     Ok(result?)
 }

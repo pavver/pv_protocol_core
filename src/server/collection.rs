@@ -1,6 +1,6 @@
 //! Server side collection subscriptions: data source contract and live window engine.
 
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::diff::Diffable;
 use crate::error::CoreError;
 use crate::list::diff_list;
@@ -201,8 +201,7 @@ pub(crate) struct TypedFactory<C: Collection, Ctx> {
 
 impl<C: Collection, Ctx: Send + Sync + 'static> SubFactory<Ctx> for TypedFactory<C, Ctx> {
     fn create(&self, query: &[u8], window: u32) -> Result<Box<dyn ServerSub<Ctx>>, ResetReason> {
-        let query: C::Query =
-            PostcardCodec::deserialize(query).map_err(|_| ResetReason::InvalidQuery)?;
+        let query: C::Query = codec::decode(query).map_err(|_| ResetReason::InvalidQuery)?;
         Ok(Box::new(TypedSub::<C, Ctx> {
             source: Arc::clone(&self.source),
             query,
@@ -224,7 +223,7 @@ impl<C: Collection, Ctx: Send + Sync + 'static> TypedSub<C, Ctx> {
         self.seq += 1;
         let event = make(self.seq);
         let terminal = matches!(event, SubscriptionEvent::Reset { .. });
-        match PostcardCodec::serialize(&event) {
+        match codec::encode(&event) {
             Ok(bytes) => OutEvent {
                 seq: self.seq,
                 bytes,
@@ -244,7 +243,7 @@ impl<C: Collection, Ctx: Send + Sync + 'static> TypedSub<C, Ctx> {
         };
         OutEvent {
             seq: self.seq,
-            bytes: PostcardCodec::serialize(&event).unwrap_or_default(),
+            bytes: codec::encode(&event).unwrap_or_default(),
             terminal: true,
         }
     }

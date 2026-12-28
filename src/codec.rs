@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Errors that can occur during serialization or deserialization.
+/// Errors that can occur during postcard serialization or deserialization.
 #[derive(Debug, Error)]
 pub enum CodecError {
     #[error("Serialization failed: {0}")]
@@ -10,26 +10,22 @@ pub enum CodecError {
     Deserialization(String),
 }
 
-/// A trait defining serialization and deserialization interface for protocol payloads.
-pub trait ProtocolCodec: Send + Sync + 'static {
-    /// Serialize a value to raw bytes.
-    fn serialize<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, CodecError>;
-
-    /// Deserialize a value from raw bytes.
-    fn deserialize<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError>;
+/// Serialize a value to compact postcard bytes.
+pub fn encode<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, CodecError> {
+    postcard::to_allocvec(val).map_err(|e| CodecError::Serialization(e.to_string()))
 }
 
-/// Codec implementing compact binary serialization using Postcard.
-pub struct PostcardCodec;
-
-impl ProtocolCodec for PostcardCodec {
-    fn serialize<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, CodecError> {
-        postcard::to_allocvec(val).map_err(|e| CodecError::Serialization(e.to_string()))
+/// Deserialize a value from postcard bytes, rejecting any trailing bytes.
+pub fn decode<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError> {
+    let (val, rest) =
+        postcard::take_from_bytes(bytes).map_err(|e| CodecError::Deserialization(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(CodecError::Deserialization(format!(
+            "unexpected {} trailing bytes",
+            rest.len()
+        )));
     }
-
-    fn deserialize<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError> {
-        postcard::from_bytes(bytes).map_err(|e| CodecError::Deserialization(e.to_string()))
-    }
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -37,16 +33,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn postcard_roundtrip_and_rejects_garbage() {
+    fn postcard_roundtrip_and_rejects_garbage_and_trailing_bytes() {
         let value = (42u32, "hello".to_string());
 
-        let pc = PostcardCodec::serialize(&value).expect("postcard encode");
+        let mut bytes = encode(&value).expect("postcard encode");
         assert_eq!(
-            PostcardCodec::deserialize::<(u32, String)>(&pc).expect("postcard decode"),
+            decode::<(u32, String)>(&bytes).expect("postcard decode"),
             value
         );
         assert!(matches!(
-            PostcardCodec::deserialize::<(u32, String)>(&[0xff]),
+            decode::<(u32, String)>(&[0xff]),
+            Err(CodecError::Deserialization(_))
+        ));
+
+        bytes.push(0x00);
+        assert!(matches!(
+            decode::<(u32, String)>(&bytes),
             Err(CodecError::Deserialization(_))
         ));
     }

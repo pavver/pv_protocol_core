@@ -6,7 +6,7 @@ Does not own procedural macro definitions (those live in `macros/src/`).
 - `diff/` - `Diffable` and `GetPatchType` traits, list compaction, and field patch impls
 - `server/` - request dispatcher, subscription hub, and live collection window engine
 - `build_utils.rs` - content-hash helper for downstream protocol `build.rs` scripts
-- `codec.rs` - `ProtocolCodec` trait and `PostcardCodec` implementation
+- `codec.rs` - strict postcard `encode` / `decode` functions and `CodecError`
 - `error.rs` - `CoreError`, `Fault`, and `CallError` types
 - `lib.rs` - crate root re-exports and feature-gated macro glue
 - `list.rs` - order-preserving list diffing (`diff_list`, `apply_list`, `ListOp`, `ItemChange`)

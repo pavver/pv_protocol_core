@@ -16,7 +16,7 @@ mod macros;
 pub use collection::{Change, CollectionSource, Window};
 pub use hub::{HubConfig, SubscriptionHub};
 
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::error::{CoreError, Fault};
 use crate::request::{Protocol, Request, Service, StreamRequest};
 use crate::wire::{ClientMessage, SessionRequest, SessionResponse};
@@ -124,7 +124,7 @@ pub fn reply_stream<R: StreamRequest>(result: Result<ItemStream<R>, Fault<R::Err
                     futures_util::future::ready(go)
                 })
                 .map(|item| match item {
-                    Ok(value) => PostcardCodec::serialize(&value).map_err(|e| {
+                    Ok(value) => codec::encode(&value).map_err(|e| {
                         tracing::error!(error = %e, "cannot encode stream item");
                         encode_fault::<()>(&Fault::Core(CoreError::Internal))
                     }),
@@ -142,22 +142,22 @@ pub fn reply_stream<R: StreamRequest>(result: Result<ItemStream<R>, Fault<R::Err
 fn encode_result<T: serde::Serialize, E: serde::Serialize>(
     result: &Result<T, Fault<E>>,
 ) -> Vec<u8> {
-    PostcardCodec::serialize(result).unwrap_or_else(|e| {
+    codec::encode(result).unwrap_or_else(|e| {
         tracing::error!(error = %e, "cannot encode response");
         core_error_response(CoreError::Internal)
     })
 }
 
 fn encode_fault<E: serde::Serialize>(fault: &Fault<E>) -> Vec<u8> {
-    PostcardCodec::serialize(fault).unwrap_or_else(|_| {
-        PostcardCodec::serialize(&Fault::<()>::Core(CoreError::Internal)).unwrap_or_default()
+    codec::encode(fault).unwrap_or_else(|_| {
+        codec::encode(&Fault::<()>::Core(CoreError::Internal)).unwrap_or_default()
     })
 }
 
 /// `Err(Fault::Core(e))` decodable as the response of any request type.
 fn core_error_response(e: CoreError) -> Vec<u8> {
     let result: Result<(), Fault<()>> = Err(Fault::Core(e));
-    PostcardCodec::serialize(&result).unwrap_or_default()
+    codec::encode(&result).unwrap_or_default()
 }
 
 /// Scheduling limits of one connection.
@@ -271,7 +271,7 @@ where
             tokio::select! {
                 msg = incoming.recv() => match msg {
                     Some(Incoming::Request { id, payload, .. }) => {
-                        let job = match PostcardCodec::deserialize::<ClientMessage<P::Request>>(&payload) {
+                        let job = match codec::decode::<ClientMessage<P::Request>>(&payload) {
                             Ok(ClientMessage::Call(request)) => {
                                 let cancel = CancellationToken::new();
                                 shared.inflight.lock().insert(id, cancel.clone());

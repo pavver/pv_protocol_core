@@ -3,7 +3,7 @@
 //! The transport asks for credentials only when the server does not know the device key;
 //! after a successful login the server binds the key and later connections need no password.
 
-use crate::codec::{CodecError, PostcardCodec, ProtocolCodec};
+use crate::codec::{self, CodecError};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pv_link::ClientAuth;
@@ -41,7 +41,7 @@ where
 {
     pub fn new(hello: &H) -> Result<Self, CodecError> {
         Ok(Self {
-            hello: PostcardCodec::serialize(hello)?,
+            hello: codec::encode(hello)?,
             credentials: Mutex::new(None),
             status: watch::Sender::new(AuthStatus::Pending),
             _types: PhantomData,
@@ -51,7 +51,7 @@ where
     /// Store credentials for the next login; call `TransportClient::provide_credentials`
     /// afterwards when the transport is `Unauthorized`.
     pub fn set_credentials(&self, credentials: &C) -> Result<(), CodecError> {
-        *self.credentials.lock() = Some(PostcardCodec::serialize(credentials)?);
+        *self.credentials.lock() = Some(codec::encode(credentials)?);
         Ok(())
     }
 
@@ -84,7 +84,7 @@ where
     async fn on_accepted(&self, payload: &[u8]) {
         // The device key is bound now; the password is not needed any more.
         *self.credentials.lock() = None;
-        let status = match PostcardCodec::deserialize::<A>(payload) {
+        let status = match codec::decode::<A>(payload) {
             Ok(accepted) => AuthStatus::Accepted(accepted),
             Err(e) => {
                 tracing::warn!(error = %e, "undecodable auth accept payload");
@@ -95,7 +95,7 @@ where
     }
 
     async fn on_rejected(&self, reason: &[u8]) {
-        let status = match PostcardCodec::deserialize::<R>(reason) {
+        let status = match codec::decode::<R>(reason) {
             Ok(rejected) => AuthStatus::Rejected(rejected),
             Err(e) => {
                 tracing::warn!(error = %e, "undecodable auth reject reason");
@@ -115,17 +115,14 @@ mod tests {
     #[tokio::test]
     async fn credentials_are_dropped_after_accept() -> Result<(), CodecError> {
         let auth = Auth::new(&"phone".to_string())?;
-        assert_eq!(
-            auth.hello().await,
-            PostcardCodec::serialize(&"phone".to_string())?
-        );
+        assert_eq!(auth.hello().await, codec::encode(&"phone".to_string())?);
         assert!(auth.credentials().await.is_none());
 
         auth.set_credentials(&("admin".into(), "secret".into()))?;
         assert!(auth.credentials().await.is_some());
 
         let status = auth.status();
-        auth.on_accepted(&PostcardCodec::serialize(&7u32)?).await;
+        auth.on_accepted(&codec::encode(&7u32)?).await;
         assert_eq!(*status.borrow(), AuthStatus::Accepted(7));
         assert!(auth.credentials().await.is_none());
 

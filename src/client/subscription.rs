@@ -1,7 +1,7 @@
 //! Client side subscription: local copy of the window and the application handle.
 
 use super::session::{Command, Outcome, SubState};
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::diff::Diffable;
 use crate::list::{ItemChange, apply_list_tracked, diff_list};
 use crate::request::Collection;
@@ -138,7 +138,7 @@ impl<C: Collection> SubState for TypedSub<C> {
     }
 
     fn on_event(&mut self, payload: &[u8]) -> Outcome {
-        let event: EventOf<C::Item> = match PostcardCodec::deserialize(payload) {
+        let event: EventOf<C::Item> = match codec::decode(payload) {
             Ok(e) => e,
             Err(e) => {
                 tracing::warn!(collection = C::NAME, error = %e, "undecodable subscription event");
@@ -215,7 +215,6 @@ impl<C: Collection> SubState for TypedSub<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::PostcardCodec;
     use crate::list::{ListOp, Position};
     use serde::{Deserialize, Serialize};
 
@@ -279,7 +278,7 @@ mod tests {
             total_count: items.len() as u64,
             items,
         };
-        let outcome = sub.on_event(&PostcardCodec::serialize(&snap)?);
+        let outcome = sub.on_event(&codec::encode(&snap)?);
         assert!(matches!(outcome, Outcome::Applied));
         let update = rx
             .try_recv()
@@ -292,7 +291,7 @@ mod tests {
         sub: &mut TypedSub<TestCollection>,
         event: &EventOf<TestItem>,
     ) -> Result<Outcome, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(sub.on_event(&PostcardCodec::serialize(event)?))
+        Ok(sub.on_event(&codec::encode(event)?))
     }
 
     #[test]

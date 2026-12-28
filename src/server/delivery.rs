@@ -1,6 +1,6 @@
 use super::collection::OutEvent;
 use super::hub::{HubInner, SessionCell, SessionState, SubEntry, SubscriptionHub};
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::error::CoreError;
 use crate::wire::{ServerPush, SubId};
 use pv_link::{ConnectionHandle, Priority, TransportError};
@@ -42,7 +42,7 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
             return false;
         };
         let push = ServerPush::Subscription { sub_id, event };
-        let bytes = match PostcardCodec::serialize(&push) {
+        let bytes = match codec::encode(&push) {
             Ok(b) => b,
             Err(e) => {
                 tracing::error!(error = %e, "cannot encode push");
@@ -72,7 +72,7 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         // for the `Reset` variant, so encode it with unit item types.
         let event: crate::wire::SubscriptionEvent<(), (), ()> =
             crate::wire::SubscriptionEvent::Reset { seq: 1, reason };
-        match PostcardCodec::serialize(&event) {
+        match codec::encode(&event) {
             Ok(bytes) => {
                 self.push(conn, sub_id, bytes);
             }

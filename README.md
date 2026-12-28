@@ -9,7 +9,7 @@ Generic typed protocol, subscription session, incremental diff, and live collect
 - Cursor pagination (`Page`, `PageRequest`, `Cursor`, `SortOrder`).
 - Reconnect-surviving subscription sessions (`Hello`, `seq`, event buffer, `Resync`, `Snapshot`).
 - Server-side live collection engine (`SubscriptionHub`, `CollectionSource`) with projection, filtering, sorting, and live windows.
-- Content-hash protocol versioning (`build-utils`) and `PostcardCodec`.
+- Content-hash protocol versioning (`build-utils`) and strict postcard wire encoding (`codec`).
 - Client side builds for native targets and `wasm32-unknown-unknown`.
 
 ## Feature Flags

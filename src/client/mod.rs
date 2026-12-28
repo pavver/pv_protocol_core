@@ -7,7 +7,7 @@ mod subscription;
 pub use auth::{AuthStatus, CredentialsAuth};
 pub use subscription::{Subscription, SubscriptionUpdate};
 
-use crate::codec::{PostcardCodec, ProtocolCodec};
+use crate::codec;
 use crate::error::{CallError, Fault};
 use crate::request::{
     Collection, CollectionRoute, Includes, Protocol, Request, Routed, StreamRequest,
@@ -56,7 +56,7 @@ impl<P: Protocol> ProtocolClient<P> {
     {
         let payload = encode_call::<P, R>(request)?;
         let response = self.transport.request(payload, R::PRIORITY).await?;
-        let result: Result<R::Response, Fault<R::Error>> = PostcardCodec::deserialize(&response)?;
+        let result: Result<R::Response, Fault<R::Error>> = codec::decode(&response)?;
         result.map_err(CallError::from)
     }
 
@@ -79,7 +79,7 @@ impl<P: Protocol> ProtocolClient<P> {
         C: Collection + CollectionRoute,
         P: Includes<C::Service>,
     {
-        let query = PostcardCodec::serialize(&query)?;
+        let query = codec::encode(&query)?;
         Ok(self.session.watch::<C>(SubId::new(), query, window))
     }
 }
@@ -96,7 +96,7 @@ where
     P: Includes<R::Service>,
 {
     let message: ClientMessage<P::Request> = ClientMessage::Call(P::wrap(request.wrap()));
-    PostcardCodec::serialize(&message)
+    codec::encode(&message)
 }
 
 /// Items of a streamed response. Dropping it cancels the stream on the server.
@@ -109,9 +109,9 @@ impl<R: StreamRequest> CallStream<R> {
     /// Next item; `None` after a successful end, `Some(Err(_))` once on failure.
     pub async fn next(&mut self) -> Option<Result<R::Item, CallError<R::Error>>> {
         Some(match self.inner.next().await? {
-            Ok(bytes) => PostcardCodec::deserialize(&bytes).map_err(CallError::from),
+            Ok(bytes) => codec::decode(&bytes).map_err(CallError::from),
             Err(TransportError::Remote(payload)) => {
-                match PostcardCodec::deserialize::<Fault<R::Error>>(&payload) {
+                match codec::decode::<Fault<R::Error>>(&payload) {
                     Ok(fault) => Err(fault.into()),
                     Err(e) => Err(e.into()),
                 }
