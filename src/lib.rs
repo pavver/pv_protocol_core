@@ -22,7 +22,7 @@ pub mod version;
 pub mod wire;
 
 pub use client::{CallStream, ProtocolClient, Subscription, SubscriptionUpdate};
-pub use codec::{CodecError, JsonCodec, PostcardCodec, ProtocolCodec};
+pub use codec::{CodecError, PostcardCodec, ProtocolCodec};
 pub use diff::{Diffable, GetPatchType};
 pub use error::{CallError, CoreError, Fault};
 pub use list::{ItemChange, ListError, ListOp, ListOps, Position, apply_list, diff_list};

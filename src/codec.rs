@@ -32,25 +32,12 @@ impl ProtocolCodec for PostcardCodec {
     }
 }
 
-/// Codec implementing readable text serialization using JSON.
-pub struct JsonCodec;
-
-impl ProtocolCodec for JsonCodec {
-    fn serialize<T: serde::Serialize>(val: &T) -> Result<Vec<u8>, CodecError> {
-        serde_json::to_vec(val).map_err(|e| CodecError::Serialization(e.to_string()))
-    }
-
-    fn deserialize<'a, T: serde::Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, CodecError> {
-        serde_json::from_slice(bytes).map_err(|e| CodecError::Deserialization(e.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn postcard_and_json_roundtrip_and_reject_garbage() {
+    fn postcard_roundtrip_and_rejects_garbage() {
         let value = (42u32, "hello".to_string());
 
         let pc = PostcardCodec::serialize(&value).expect("postcard encode");
@@ -60,16 +47,6 @@ mod tests {
         );
         assert!(matches!(
             PostcardCodec::deserialize::<(u32, String)>(&[0xff]),
-            Err(CodecError::Deserialization(_))
-        ));
-
-        let js = JsonCodec::serialize(&value).expect("json encode");
-        assert_eq!(
-            JsonCodec::deserialize::<(u32, String)>(&js).expect("json decode"),
-            value
-        );
-        assert!(matches!(
-            JsonCodec::deserialize::<(u32, String)>(b"not json"),
             Err(CodecError::Deserialization(_))
         ));
     }
