@@ -1,0 +1,15 @@
+[package]
+name = "pv_protocol_macros"
+version = "0.1.0"
+edition = "2024"
+description = "Procedural macros for pv_protocol_core (derive(Diffable))"
+license = "MIT"
+repository = "https://github.com/pavver/pv_protocol_core"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2.0", features = ["full", "extra-traits", "parsing"] }
+quote = "1.0.47"
+proc-macro2 = "1.0.107"
