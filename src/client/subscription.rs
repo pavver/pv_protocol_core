@@ -17,6 +17,7 @@ pub enum SubscriptionUpdate<T: Diffable> {
     Changes {
         changes: Vec<ItemChange<T::Key>>,
         items: Arc<Vec<T>>,
+        offset: u32,
         total_count: u64,
     },
     /// The server terminated the subscription; no further updates follow.
@@ -29,6 +30,7 @@ pub struct Subscription<C: Collection> {
     updates: mpsc::UnboundedReceiver<SubscriptionUpdate<C::Item>>,
     commands: mpsc::UnboundedSender<Command>,
     items: Arc<Vec<C::Item>>,
+    offset: u32,
     total_count: u64,
 }
 
@@ -43,6 +45,7 @@ impl<C: Collection> Subscription<C> {
             updates,
             commands,
             items: Arc::new(Vec::new()),
+            offset: 0,
             total_count: 0,
         }
     }
@@ -55,10 +58,14 @@ impl<C: Collection> Subscription<C> {
     pub async fn next(&mut self) -> Option<SubscriptionUpdate<C::Item>> {
         let update = self.updates.recv().await?;
         if let SubscriptionUpdate::Changes {
-            items, total_count, ..
+            items,
+            offset,
+            total_count,
+            ..
         } = &update
         {
             self.items = Arc::clone(items);
+            self.offset = *offset;
             self.total_count = *total_count;
         }
         Some(update)
@@ -67,6 +74,11 @@ impl<C: Collection> Subscription<C> {
     /// Window content as of the last update returned by `next`.
     pub fn items(&self) -> &Arc<Vec<C::Item>> {
         &self.items
+    }
+
+    /// Leading 0-based index of the current sliding window.
+    pub fn offset(&self) -> u32 {
+        self.offset
     }
 
     /// Number of items matching the query, as of the last update.
@@ -79,6 +91,15 @@ impl<C: Collection> Subscription<C> {
         let _ = self.commands.send(Command::Extend {
             sub_id: self.sub_id,
             count,
+        });
+    }
+
+    /// Move or resize the live sliding window (`offset..offset+window`).
+    pub fn set_window(&self, offset: u32, window: u32) {
+        let _ = self.commands.send(Command::SetWindow {
+            sub_id: self.sub_id,
+            offset,
+            window,
         });
     }
 }
@@ -115,10 +136,16 @@ impl<C: Collection> TypedSub<C> {
         Outcome::Resync
     }
 
-    fn publish(&self, changes: Vec<ItemChange<<C::Item as Diffable>::Key>>, total_count: u64) {
+    fn publish(
+        &self,
+        changes: Vec<ItemChange<<C::Item as Diffable>::Key>>,
+        offset: u32,
+        total_count: u64,
+    ) {
         let _ = self.updates.send(SubscriptionUpdate::Changes {
             changes,
             items: Arc::clone(&self.items),
+            offset,
             total_count,
         });
     }
@@ -148,6 +175,7 @@ impl<C: Collection> SubState for TypedSub<C> {
         match event {
             SubscriptionEvent::Snapshot {
                 seq,
+                offset,
                 items,
                 total_count,
             } => {
@@ -164,11 +192,12 @@ impl<C: Collection> SubState for TypedSub<C> {
                 };
                 self.last_seq = Some(seq);
                 self.awaiting_snapshot = false;
-                self.publish(changes, total_count);
+                self.publish(changes, offset, total_count);
                 Outcome::Applied
             }
             SubscriptionEvent::Delta {
                 seq,
+                offset,
                 ops,
                 total_count,
             } => {
@@ -195,7 +224,7 @@ impl<C: Collection> SubState for TypedSub<C> {
                 match apply_list_tracked(current, &ops) {
                     Ok(changes) => {
                         self.last_seq = Some(seq);
-                        self.publish(changes, total_count);
+                        self.publish(changes, offset, total_count);
                         Outcome::Applied
                     }
                     Err(e) => {
@@ -275,6 +304,7 @@ mod tests {
         let mut sub = TypedSub::<TestCollection>::new(tx);
         let snap: EventOf<TestItem> = SubscriptionEvent::Snapshot {
             seq: 1,
+            offset: 0,
             total_count: items.len() as u64,
             items,
         };
@@ -301,6 +331,7 @@ mod tests {
         // Delta with a seq gap (seq 3 instead of 2) -> Outcome::Resync
         let delta_gap = SubscriptionEvent::Delta {
             seq: 3,
+            offset: 0,
             ops: vec![ListOp::Insert {
                 item: item(2, 20),
                 at: Position::After(1),
@@ -313,6 +344,7 @@ mod tests {
         // Further deltas are ignored (no update sent) while awaiting snapshot
         let delta_ignored = SubscriptionEvent::Delta {
             seq: 4,
+            offset: 0,
             ops: vec![ListOp::Insert {
                 item: item(3, 30),
                 at: Position::After(1),
@@ -331,6 +363,7 @@ mod tests {
         // Next snapshot arrives at seq 5
         let snap2 = SubscriptionEvent::Snapshot {
             seq: 5,
+            offset: 0,
             items: vec![item(1, 10), item(2, 20)],
             total_count: 2,
         };
@@ -341,6 +374,7 @@ mod tests {
         // After snapshot, deltas apply again at seq 6
         let delta_ok = SubscriptionEvent::Delta {
             seq: 6,
+            offset: 0,
             ops: vec![ListOp::Insert {
                 item: item(3, 30),
                 at: Position::After(2),
@@ -362,6 +396,7 @@ mod tests {
 
         let delta = SubscriptionEvent::Delta {
             seq: 2,
+            offset: 0,
             ops: vec![ListOp::Insert {
                 item: item(2, 20),
                 at: Position::After(1),
@@ -381,6 +416,7 @@ mod tests {
         // Older delta (seq 1 <= last 2) is also ignored
         let old_delta = SubscriptionEvent::Delta {
             seq: 1,
+            offset: 0,
             ops: vec![],
             total_count: 2,
         };
@@ -400,6 +436,7 @@ mod tests {
         // Delta whose ops fail to apply (missing key 999) -> Outcome::Resync
         let delta_diverged = SubscriptionEvent::Delta {
             seq: 2,
+            offset: 0,
             ops: vec![ListOp::Remove { key: 999 }],
             total_count: 1,
         };
@@ -421,6 +458,7 @@ mod tests {
 
         let delta = SubscriptionEvent::Delta {
             seq: 2,
+            offset: 0,
             ops: vec![ListOp::Insert {
                 item: item(4, 40),
                 at: Position::After(3),
@@ -433,6 +471,7 @@ mod tests {
         // Snapshot at seq 3 with items [1, 3, 4, 5] (item 2 removed, item 5 inserted)
         let snap2 = SubscriptionEvent::Snapshot {
             seq: 3,
+            offset: 0,
             items: vec![item(1, 10), item(3, 30), item(4, 40), item(5, 50)],
             total_count: 4,
         };
@@ -442,6 +481,7 @@ mod tests {
         let SubscriptionUpdate::Changes {
             changes,
             items,
+            offset: _,
             total_count,
         } = update
         else {

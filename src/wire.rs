@@ -48,7 +48,9 @@ pub struct WatchSpec {
     pub collection: String,
     /// Postcard encoded `Collection::Query`.
     pub query: Vec<u8>,
-    /// Number of leading items of the result kept live.
+    /// Leading item index of the sliding window (`0` for top of collection).
+    pub offset: u32,
+    /// Number of items of the result kept live starting at `offset`.
     pub window: u32,
     /// Last applied event; `None` asks for a snapshot.
     pub last_seq: Option<u64>,
@@ -68,6 +70,12 @@ pub enum SessionRequest {
     Extend {
         sub_id: SubId,
         count: u32,
+    },
+    /// Move or resize the sliding window (`offset` + `window` items).
+    SetWindow {
+        sub_id: SubId,
+        offset: u32,
+        window: u32,
     },
     Unwatch {
         sub_id: SubId,
@@ -113,15 +121,17 @@ pub enum ResetReason {
 /// Event of one subscription; `seq` grows by one per event.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SubscriptionEvent<K, T, P> {
-    /// Full window content.
+    /// Full window content starting at `offset`.
     Snapshot {
         seq: u64,
+        offset: u32,
         items: Vec<T>,
         total_count: u64,
     },
-    /// Ordered changes of the window, see [`crate::list`].
+    /// Ordered changes of the window at `offset`, see [`crate::list`].
     Delta {
         seq: u64,
+        offset: u32,
         ops: Vec<ListOp<K, T, P>>,
         total_count: u64,
     },

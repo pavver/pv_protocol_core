@@ -33,7 +33,7 @@ pub struct Window<T> {
 /// permissions), the query filter and the query sort order.
 #[async_trait]
 #[allow(clippy::double_must_use)]
-pub trait CollectionSource<C: Collection, Ctx>: Send + Sync + 'static {
+pub trait CollectionSource<C: Collection, Ctx: Sync>: Send + Sync + 'static {
     /// Check that `ctx` may watch `query` at all.
     fn authorize(&self, _ctx: &Ctx, _query: &C::Query) -> Result<(), ResetReason> {
         Ok(())
@@ -48,6 +48,30 @@ pub trait CollectionSource<C: Collection, Ctx>: Send + Sync + 'static {
         after: Option<&C::Item>,
         limit: u32,
     ) -> Result<Window<C::Item>, CoreError>;
+
+    /// Up to `limit` items starting at 0-based `offset` in query order (for sliding windows).
+    /// Default implementation delegates to [`Self::fetch`] and slices; override for direct SQL offset.
+    async fn fetch_at(
+        &self,
+        ctx: &Ctx,
+        query: &C::Query,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Window<C::Item>, CoreError> {
+        if offset == 0 {
+            return self.fetch(ctx, query, None, limit).await;
+        }
+        let end = offset.saturating_add(limit);
+        let mut window = self.fetch(ctx, query, None, end).await?;
+        let skip = (offset as usize).min(window.items.len());
+        window.items = window
+            .items
+            .into_iter()
+            .skip(skip)
+            .take(limit as usize)
+            .collect();
+        Ok(window)
+    }
 
     /// The item as `ctx` sees it if it matches `query`; `None` if hidden or filtered out.
     fn admit(&self, ctx: &Ctx, query: &C::Query, item: &C::Item) -> Option<C::Item>;
@@ -64,19 +88,21 @@ pub(crate) enum Applied {
     Refetch,
 }
 
-/// The first `limit` items of a query result, kept up to date in memory.
+/// Sliding window (`offset..offset+limit`) of a query result, kept up to date in memory.
 #[derive(Debug, Clone)]
 pub(crate) struct LiveWindow<T> {
     pub items: Vec<T>,
     pub total: u64,
+    pub offset: u32,
     pub limit: u32,
 }
 
 impl<T: Diffable + Clone> LiveWindow<T> {
-    pub fn new(limit: u32) -> Self {
+    pub fn new(offset: u32, limit: u32) -> Self {
         Self {
             items: Vec::new(),
             total: 0,
+            offset,
             limit,
         }
     }
@@ -87,7 +113,7 @@ impl<T: Diffable + Clone> LiveWindow<T> {
 
     /// `true` when every matching item is inside the window.
     fn complete(&self) -> bool {
-        self.total <= self.items.len() as u64
+        self.offset == 0 && self.total <= self.items.len() as u64
     }
 
     /// Apply a change; `admit` / `compare` are the source rules bound to the subscriber.
@@ -97,6 +123,9 @@ impl<T: Diffable + Clone> LiveWindow<T> {
         admit: impl Fn(&T) -> Option<T>,
         compare: impl Fn(&T, &T) -> Ordering,
     ) -> Applied {
+        if self.offset > 0 {
+            return Applied::Refetch;
+        }
         let limit = self.limit as usize;
         match change {
             Change::Removed(key) => match self.position(key) {
@@ -187,12 +216,19 @@ pub(crate) trait ServerSub<Ctx>: Send + Sync {
     async fn apply(&mut self, ctx: &Ctx, changes: &[ErasedChange]) -> Option<OutEvent>;
     /// Grow the window by `count` items.
     async fn extend(&mut self, ctx: &Ctx, count: u32) -> Option<OutEvent>;
-    fn set_window(&mut self, window: u32);
+    /// Move or resize the sliding window and emit a minimal delta.
+    async fn move_window(&mut self, ctx: &Ctx, offset: u32, window: u32) -> Option<OutEvent>;
+    fn set_window(&mut self, offset: u32, window: u32);
 }
 
 /// Creates subscriptions of one collection from wire queries.
 pub(crate) trait SubFactory<Ctx>: Send + Sync {
-    fn create(&self, query: &[u8], window: u32) -> Result<Box<dyn ServerSub<Ctx>>, ResetReason>;
+    fn create(
+        &self,
+        query: &[u8],
+        offset: u32,
+        window: u32,
+    ) -> Result<Box<dyn ServerSub<Ctx>>, ResetReason>;
 }
 
 pub(crate) struct TypedFactory<C: Collection, Ctx> {
@@ -200,12 +236,17 @@ pub(crate) struct TypedFactory<C: Collection, Ctx> {
 }
 
 impl<C: Collection, Ctx: Send + Sync + 'static> SubFactory<Ctx> for TypedFactory<C, Ctx> {
-    fn create(&self, query: &[u8], window: u32) -> Result<Box<dyn ServerSub<Ctx>>, ResetReason> {
+    fn create(
+        &self,
+        query: &[u8],
+        offset: u32,
+        window: u32,
+    ) -> Result<Box<dyn ServerSub<Ctx>>, ResetReason> {
         let query: C::Query = codec::decode(query).map_err(|_| ResetReason::InvalidQuery)?;
         Ok(Box::new(TypedSub::<C, Ctx> {
             source: Arc::clone(&self.source),
             query,
-            window: LiveWindow::new(window),
+            window: LiveWindow::new(offset, window),
             seq: 0,
         }))
     }
@@ -252,7 +293,7 @@ impl<C: Collection, Ctx: Send + Sync + 'static> TypedSub<C, Ctx> {
         self.source.authorize(ctx, &self.query)?;
         let window = self
             .source
-            .fetch(ctx, &self.query, None, self.window.limit)
+            .fetch_at(ctx, &self.query, self.window.offset, self.window.limit)
             .await
             .map_err(ResetReason::from)?;
         self.window.items = window.items;
@@ -260,14 +301,16 @@ impl<C: Collection, Ctx: Send + Sync + 'static> TypedSub<C, Ctx> {
         Ok(())
     }
 
-    fn delta(&mut self, old: &[C::Item], old_total: u64) -> Option<OutEvent> {
+    fn delta(&mut self, old: &[C::Item], old_offset: u32, old_total: u64) -> Option<OutEvent> {
         let ops = diff_list(old, &self.window.items);
-        if ops.is_empty() && old_total == self.window.total {
+        if ops.is_empty() && old_offset == self.window.offset && old_total == self.window.total {
             return None;
         }
+        let offset = self.window.offset;
         let total_count = self.window.total;
         Some(self.event(|seq| SubscriptionEvent::Delta {
             seq,
+            offset,
             ops,
             total_count,
         }))
@@ -286,9 +329,11 @@ impl<C: Collection, Ctx: Send + Sync + 'static> ServerSub<Ctx> for TypedSub<C, C
             return self.reset(reason);
         }
         let items = self.window.items.clone();
+        let offset = self.window.offset;
         let total_count = self.window.total;
         self.event(|seq| SubscriptionEvent::Snapshot {
             seq,
+            offset,
             items,
             total_count,
         })
@@ -296,6 +341,7 @@ impl<C: Collection, Ctx: Send + Sync + 'static> ServerSub<Ctx> for TypedSub<C, C
 
     async fn apply(&mut self, ctx: &Ctx, changes: &[ErasedChange]) -> Option<OutEvent> {
         let old = self.window.items.clone();
+        let old_offset = self.window.offset;
         let old_total = self.window.total;
         let mut refetch = false;
         for erased in changes.iter().filter(|c| c.collection == C::NAME) {
@@ -318,11 +364,12 @@ impl<C: Collection, Ctx: Send + Sync + 'static> ServerSub<Ctx> for TypedSub<C, C
             self.seq += 1;
             return Some(self.reset(reason));
         }
-        self.delta(&old, old_total)
+        self.delta(&old, old_offset, old_total)
     }
 
     async fn extend(&mut self, ctx: &Ctx, count: u32) -> Option<OutEvent> {
         let old = self.window.items.clone();
+        let old_offset = self.window.offset;
         let old_total = self.window.total;
         self.window.limit = self.window.limit.saturating_add(count);
         let fetched = self
@@ -347,10 +394,24 @@ impl<C: Collection, Ctx: Send + Sync + 'static> ServerSub<Ctx> for TypedSub<C, C
                 }
             }
         }
-        self.delta(&old, old_total)
+        self.delta(&old, old_offset, old_total)
     }
 
-    fn set_window(&mut self, window: u32) {
+    async fn move_window(&mut self, ctx: &Ctx, offset: u32, window: u32) -> Option<OutEvent> {
+        let old = self.window.items.clone();
+        let old_offset = self.window.offset;
+        let old_total = self.window.total;
+        self.window.offset = offset;
+        self.window.limit = window;
+        if let Err(reason) = self.load(ctx).await {
+            self.seq += 1;
+            return Some(self.reset(reason));
+        }
+        self.delta(&old, old_offset, old_total)
+    }
+
+    fn set_window(&mut self, offset: u32, window: u32) {
+        self.window.offset = offset;
         self.window.limit = window;
     }
 }
@@ -416,6 +477,7 @@ mod tests {
         LiveWindow {
             items,
             total,
+            offset: 0,
             limit,
         }
     }

@@ -5,8 +5,9 @@ use super::delivery::{flusher, reaper, replay_from};
 use super::collection::{
     Change, CollectionSource, ErasedChange, ServerSub, SubFactory, TypedFactory,
 };
+use crate::error::Fault;
 use crate::request::Collection;
-use crate::wire::{SessionId, SessionResponse, SubId, WatchSpec};
+use crate::wire::{SessionId, SessionRequest, SessionResponse, SubId, WatchSpec};
 use parking_lot::{Mutex, RwLock};
 use pv_link::{CloseReason, ConnectionHandle, PublicKey};
 use std::collections::{HashMap, VecDeque};
@@ -208,6 +209,60 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         }
     }
 
+    /// Dispatch one `SessionRequest` for a connection.
+    pub(crate) async fn handle_session_request(
+        &self,
+        session: &mut Option<Arc<SessionCell<Ctx>>>,
+        handle: &ConnectionHandle,
+        ctx: &Ctx,
+        request: SessionRequest,
+    ) -> Result<SessionResponse, Fault<()>> {
+        match request {
+            SessionRequest::Hello {
+                session_id,
+                subscriptions,
+            } => {
+                let (cell, response) = self
+                    .hello(handle, ctx.clone(), session_id, subscriptions)
+                    .await;
+                *session = Some(cell);
+                Ok(response)
+            }
+            SessionRequest::Watch(spec) => {
+                self.watch(session, handle, ctx, spec).await;
+                Ok(SessionResponse::Done)
+            }
+            SessionRequest::Extend { sub_id, count } => {
+                if let Some(cell) = session {
+                    self.extend(cell, sub_id, count).await;
+                }
+                Ok(SessionResponse::Done)
+            }
+            SessionRequest::SetWindow {
+                sub_id,
+                offset,
+                window,
+            } => {
+                if let Some(cell) = session {
+                    self.set_window(cell, sub_id, offset, window).await;
+                }
+                Ok(SessionResponse::Done)
+            }
+            SessionRequest::Unwatch { sub_id } => {
+                if let Some(cell) = session {
+                    self.unwatch(cell, sub_id).await;
+                }
+                Ok(SessionResponse::Done)
+            }
+            SessionRequest::Resync { sub_id } => {
+                if let Some(cell) = session {
+                    self.resync(cell, sub_id).await;
+                }
+                Ok(SessionResponse::Done)
+            }
+        }
+    }
+
     /// `Hello`: resume the device's session or start a new one, then bring every
     /// listed subscription up to date (buffered events or a snapshot).
     pub(crate) async fn hello(
@@ -285,6 +340,34 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         }
         entry.spec.window = entry.spec.window.saturating_add(delta);
         if let Some(event) = entry.sub.extend(ctx, delta).await {
+            let terminal = self.emit(entry, conn.as_ref(), event);
+            if terminal {
+                subs.remove(&sub_id);
+            }
+        }
+    }
+
+    pub(crate) async fn set_window(
+        &self,
+        cell: &SessionCell<Ctx>,
+        sub_id: SubId,
+        offset: u32,
+        window: u32,
+    ) {
+        let mut state = cell.state.lock().await;
+        let SessionState {
+            ctx, conn, subs, ..
+        } = &mut *state;
+        let Some(entry) = subs.get_mut(&sub_id) else {
+            return;
+        };
+        let clamped_window = window.min(self.inner.config.max_window);
+        if entry.spec.offset == offset && entry.spec.window == clamped_window {
+            return;
+        }
+        entry.spec.offset = offset;
+        entry.spec.window = clamped_window;
+        if let Some(event) = entry.sub.move_window(ctx, offset, clamped_window).await {
             let terminal = self.emit(entry, conn.as_ref(), event);
             if terminal {
                 subs.remove(&sub_id);
@@ -375,7 +458,7 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
             .get(spec.collection.as_str())
             .cloned();
         let created = match factory {
-            Some(f) => f.create(&spec.query, spec.window),
+            Some(f) => f.create(&spec.query, spec.offset, spec.window),
             None => Err(crate::wire::ResetReason::UnknownCollection),
         };
         let sub = match created {
@@ -409,9 +492,10 @@ impl<Ctx: Clone + Send + Sync + 'static> SubscriptionHub<Ctx> {
         if spec.window > cfg.max_window {
             spec.window = cfg.max_window;
         }
-        let window_changed = entry.spec.window != spec.window;
+        let window_changed = entry.spec.offset != spec.offset || entry.spec.window != spec.window;
         if window_changed {
-            entry.sub.set_window(spec.window);
+            entry.sub.set_window(spec.offset, spec.window);
+            entry.spec.offset = spec.offset;
             entry.spec.window = spec.window;
         }
         let replay = match spec.last_seq {

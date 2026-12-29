@@ -50,6 +50,11 @@ pub(crate) enum Command {
         sub_id: SubId,
         count: u32,
     },
+    SetWindow {
+        sub_id: SubId,
+        offset: u32,
+        window: u32,
+    },
     Unwatch {
         sub_id: SubId,
     },
@@ -83,6 +88,7 @@ impl SessionHandle {
             sub_id,
             collection: C::NAME.to_string(),
             query,
+            offset: 0,
             window,
             last_seq: None,
         };
@@ -197,6 +203,21 @@ impl Session {
                 if let Some(entry) = self.subs.get_mut(&sub_id) {
                     entry.spec.window = entry.spec.window.saturating_add(count);
                     self.send(SessionRequest::Extend { sub_id, count });
+                }
+            }
+            Command::SetWindow {
+                sub_id,
+                offset,
+                window,
+            } => {
+                if let Some(entry) = self.subs.get_mut(&sub_id) {
+                    entry.spec.offset = offset;
+                    entry.spec.window = window;
+                    self.send(SessionRequest::SetWindow {
+                        sub_id,
+                        offset,
+                        window,
+                    });
                 }
             }
             Command::Unwatch { sub_id } => {

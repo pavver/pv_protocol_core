@@ -417,7 +417,10 @@ where
                 cancel,
             } => run_call::<P, H, Ctx>(&shared, id, request, None, cancel).await,
             Job::Session { id, request } => {
-                let result = session_request(&shared, &mut session, request).await;
+                let result = shared
+                    .hub
+                    .handle_session_request(&mut session, &shared.handle, &shared.ctx, request)
+                    .await;
                 let bytes = encode_unary_result::<SessionResponse, ()>(&result);
                 if let Err(e) = shared.handle.respond(id, bytes).await {
                     tracing::debug!(error = %e, "cannot answer session request");
@@ -426,57 +429,6 @@ where
         }
     }
     session
-}
-
-async fn session_request<H, Ctx>(
-    shared: &ConnShared<H, Ctx>,
-    session: &mut Option<Arc<SessionCell<Ctx>>>,
-    request: SessionRequest,
-) -> Result<SessionResponse, Fault<()>>
-where
-    Ctx: Clone + Send + Sync + 'static,
-{
-    let hub = &shared.hub;
-    match request {
-        SessionRequest::Hello {
-            session_id,
-            subscriptions,
-        } => {
-            let (cell, response) = hub
-                .hello(
-                    &shared.handle,
-                    shared.ctx.clone(),
-                    session_id,
-                    subscriptions,
-                )
-                .await;
-            // An implicit session created by an early `Watch` is abandoned and expires by TTL.
-            *session = Some(cell);
-            Ok(response)
-        }
-        SessionRequest::Watch(spec) => {
-            hub.watch(session, &shared.handle, &shared.ctx, spec).await;
-            Ok(SessionResponse::Done)
-        }
-        SessionRequest::Extend { sub_id, count } => {
-            if let Some(cell) = session {
-                hub.extend(cell, sub_id, count).await;
-            }
-            Ok(SessionResponse::Done)
-        }
-        SessionRequest::Unwatch { sub_id } => {
-            if let Some(cell) = session {
-                hub.unwatch(cell, sub_id).await;
-            }
-            Ok(SessionResponse::Done)
-        }
-        SessionRequest::Resync { sub_id } => {
-            if let Some(cell) = session {
-                hub.resync(cell, sub_id).await;
-            }
-            Ok(SessionResponse::Done)
-        }
-    }
 }
 
 async fn run_call<P, H, Ctx>(
